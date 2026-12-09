@@ -33,4 +33,7 @@ namespace OpenRCT2::PathFinding
 
     int32_t GuestPathFindParkEntranceLeaving(Peep& peep, uint8_t edges);
 
+    // Allows tests to compare guest pathfinding with and without line of sight.
+    void SetGuestLineOfSightEnabled(bool enabled);
+
 } // namespace OpenRCT2::PathFinding

@@ -27,8 +27,11 @@
 #include "../world/tile_element/TileElement.h"
 #include "../world/tile_element/TrackElement.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
+#include <optional>
 
 namespace OpenRCT2::PathFinding
 {
@@ -44,6 +47,41 @@ namespace OpenRCT2::PathFinding
         { kMaxJunctionsStaff, kMaxJunctionsGuest, kMaxJunctionsGuestWithMap, kMaxJunctionsGuestLeavingPark,
           kMaxJunctionsGuestLeavingParkLost });
 
+    // Guests can see along straight footpaths up to this many tiles away.
+    static constexpr int32_t kLineOfSightRange = 16;
+
+    static bool _guestLineOfSightEnabled = true;
+
+    /**
+     * The footpath tiles a guest can currently see: every tile reachable by walking in a
+     * straight line from the guest's tile, until the path ends, turns away, is blocked by a
+     * wall, enters a queue or kLineOfSightRange is reached.
+     */
+    struct LineOfSight
+    {
+        TileCoordsXYZ origin;
+        std::array<TileCoordsXYZ, kLineOfSightRange * kNumOrthogonalDirections> tiles;
+        uint8_t count = 0;
+
+        void add(const TileCoordsXYZ& loc)
+        {
+            if (count < tiles.size())
+                tiles[count++] = loc;
+        }
+
+        bool contains(const TileCoordsXYZ& loc) const
+        {
+            return std::find(tiles.begin(), tiles.begin() + count, loc) != tiles.begin() + count;
+        }
+
+        // Whether walking in the given direction at loc follows one of the guest's lines of sight.
+        bool isAlongSight(const TileCoordsXYZ& loc, Direction direction) const
+        {
+            const bool alongX = (direction & 1) == 0;
+            return (alongX ? loc.y == origin.y : loc.x == origin.x) && contains(loc);
+        }
+    };
+
     struct PathFindingState
     {
         int8_t junctionCount;
@@ -58,6 +96,11 @@ namespace OpenRCT2::PathFinding
             TileCoordsXYZ location;
             Direction direction;
         } history[kMaxJunctions + 1];
+        // Footpath tiles the guest can see.
+        const LineOfSight* lineOfSight = nullptr;
+        // The junction in sight that the current search path went straight through without
+        // counting it towards the junction search limit, if any.
+        std::optional<TileCoordsXYZ> visibleJunction;
     };
 
     static int32_t GuestSurfacePathFinding(Peep& peep);
@@ -189,6 +232,82 @@ namespace OpenRCT2::PathFinding
     static int32_t PathGetPermittedEdges(bool ignoreBanners, const PathElement* pathElement)
     {
         return BannerClearPathEdges(ignoreBanners, pathElement, pathElement->getEdgesAndCorners()) & 0x0F;
+    }
+
+    static const PathElement* GetWalkablePathElement(const TileCoordsXYZ& loc, Direction direction)
+    {
+        for (auto* tileElement : TileElementsView(loc))
+        {
+            if (tileElement->isGhost())
+                continue;
+            const auto* pathElement = tileElement->as<PathElement>();
+            if (pathElement != nullptr && FootpathIsZAndDirectionValid(*pathElement, loc.z, direction))
+                return pathElement;
+        }
+        return nullptr;
+    }
+
+    /**
+     * Follows the footpath from loc in a straight line in the given direction, as far as a guest
+     * standing on pathElement can see. For each tile stepped onto, onTile(location, pathElement) is
+     * called, where pathElement is nullptr if the tile has no connecting footpath (e.g. a ride
+     * entrance). onTile returns false to stop looking further.
+     */
+    template<typename TOnTile>
+    static void LookAlongPath(TileCoordsXYZ loc, const PathElement* pathElement, Direction direction, TOnTile&& onTile)
+    {
+        for (int32_t distance = 0; distance < kLineOfSightRange && pathElement != nullptr; distance++)
+        {
+            if (!(PathGetPermittedEdges(false, pathElement) & (1u << direction)))
+                return;
+
+            const auto coords = loc.toCoordsXYZ();
+            if (WallInTheWay({ coords, coords.z, coords.z + kPathClearance }, direction))
+                return;
+
+            if (pathElement->isSloped() && pathElement->getSlopeDirection() == direction)
+                loc.z += 2;
+            loc += TileDirectionDelta[direction];
+
+            pathElement = GetWalkablePathElement(loc, direction);
+            if (pathElement != nullptr)
+                loc.z = pathElement->baseHeight;
+
+            if (!onTile(loc, pathElement))
+                return;
+
+            // Queues are walled in by their railings: a guest cannot see along them.
+            if (pathElement != nullptr && pathElement->isQueue())
+                return;
+        }
+    }
+
+    /**
+     * Fills lineOfSight with the footpath tiles the guest can see from loc. Returns the direction in
+     * which the guest can see the goal along one of the given edges, otherwise kInvalidDirection.
+     */
+    static Direction GetLineOfSight(
+        const TileCoordsXYZ& loc, const PathElement* pathElement, const TileCoordsXYZ& goal, uint8_t edges,
+        LineOfSight& lineOfSight)
+    {
+        Direction goalDirection = kInvalidDirection;
+        lineOfSight.origin = loc;
+        for (Direction direction : kAllDirections)
+        {
+            LookAlongPath(loc, pathElement, direction, [&](const TileCoordsXYZ& seenLoc, const PathElement* seenPath) {
+                if (seenLoc == goal && (edges & (1u << direction)) && goalDirection == kInvalidDirection)
+                    goalDirection = direction;
+                if (seenPath != nullptr)
+                    lineOfSight.add(seenLoc);
+                return true;
+            });
+        }
+        return goalDirection;
+    }
+
+    void SetGuestLineOfSightEnabled(bool enabled)
+    {
+        _guestLineOfSightEnabled = enabled;
     }
 
     /**
@@ -1043,6 +1162,10 @@ namespace OpenRCT2::PathFinding
             }
 
             bool isThinJunction = false;
+            /* A guest can see the next junction ahead along a straight path, so going straight
+             * through it does not count towards the junction search limit. Only the first such
+             * junction on each search path is free, which keeps the search from growing. */
+            bool isVisibleJunction = false;
             if (searchResult == PathSearchResult::junction)
             {
                 /* Check if this is a thin junction. And perform additional
@@ -1086,8 +1209,21 @@ namespace OpenRCT2::PathFinding
                         }
                     }
 
-                    if (!pathLoop)
+                    if (!pathLoop && state.lineOfSight != nullptr && !state.visibleJunction.has_value()
+                        && state.lineOfSight->isAlongSight(loc, testEdge))
                     {
+                        /* The search path follows the guest's line of sight through this
+                         * junction. Going straight on is free; only turning off counts
+                         * towards the junction search limit (see below). */
+                        isVisibleJunction = true;
+                    }
+
+                    if (!pathLoop && !isVisibleJunction)
+                    {
+                        /* Check if the current search path has already gone straight
+                         * through this junction for free, i.e. this is a loop. */
+                        pathLoop = state.visibleJunction == loc;
+
                         /* Check the _peepPathFindHistory to see if this junction has been
                          * previously passed through in the current search path.
                          * i.e. this is a loop in the current search path. */
@@ -1109,12 +1245,16 @@ namespace OpenRCT2::PathFinding
                         continue;
                     }
 
+                    if (isVisibleJunction)
+                    {
+                        state.visibleJunction = loc;
+                    }
                     /* If the junction search limit is reached, the
                      * current search path ends here. The goal may still
                      * be reachable from here.
                      * If the search result is better than the best so far (in the parameters),
                      * then update the parameters with this search before continuing to the next map element. */
-                    if (state.junctionCount <= 0)
+                    else if (state.junctionCount <= 0)
                     {
                         if (newScore < *endScore || (newScore == *endScore && numSteps < *endSteps))
                         {
@@ -1138,12 +1278,15 @@ namespace OpenRCT2::PathFinding
                         continue;
                     }
 
-                    /* This junction was NOT previously visited in the current
-                     * search path, so add the junction to the history. */
-                    state.history[state.junctionCount].location = loc;
-                    // .direction take is added below.
+                    else
+                    {
+                        /* This junction was NOT previously visited in the current
+                         * search path, so add the junction to the history. */
+                        state.history[state.junctionCount].location = loc;
+                        // .direction take is added below.
 
-                    state.junctionCount--;
+                        state.junctionCount--;
+                    }
                 }
             }
 
@@ -1181,10 +1324,35 @@ namespace OpenRCT2::PathFinding
                     }
                 }
 
-                if (isThinJunction)
+                if (isThinJunction && !isVisibleJunction)
                 {
                     /* Add the current test_edge to the history. */
                     state.history[state.junctionCount + 1].direction = nextTestEdge;
+                }
+                else if (isVisibleJunction && nextTestEdge != testEdge)
+                {
+                    /* Turning off the line of sight at a visible junction is a
+                     * decision like any other junction. */
+                    if (state.junctionCount <= 0)
+                    {
+                        if (newScore < *endScore || (newScore == *endScore && numSteps < *endSteps))
+                        {
+                            *endScore = newScore;
+                            *endSteps = numSteps;
+                            *endXYZ = loc;
+                            *endJunctions = state.maxJunctions;
+                            for (uint8_t junctInd = 0; junctInd < *endJunctions; junctInd++)
+                            {
+                                uint8_t histIdx = state.maxJunctions - junctInd;
+                                junctionList[junctInd] = state.history[histIdx].location;
+                                directionList[junctInd] = state.history[histIdx].direction;
+                            }
+                        }
+                        continue;
+                    }
+                    state.history[state.junctionCount].location = loc;
+                    state.history[state.junctionCount].direction = nextTestEdge;
+                    state.junctionCount--;
                 }
 
                 PeepPathfindHeuristicSearch(
@@ -1196,6 +1364,11 @@ namespace OpenRCT2::PathFinding
                     &peep, "Returned to %d,%d,%d; Steps: %u; edge: %d; Score: %d", loc.x >> 5, loc.y >> 5, loc.z, numSteps,
                     nextTestEdge, *endScore);
             } while ((nextTestEdge = Numerics::bitScanForward(edges)) != -1);
+
+            if (isVisibleJunction)
+            {
+                state.visibleJunction.reset();
+            }
 
         } while (!(tileElement++)->isLastForTile());
 
@@ -1369,8 +1542,24 @@ namespace OpenRCT2::PathFinding
 
         int32_t chosenEdge = Numerics::bitScanForward(edges);
 
+        /* Guests can see along straight footpaths. Junctions in sight do not count
+         * towards the junction search limit, and a guest who can see the goal
+         * walks straight towards it. */
+        LineOfSight lineOfSight;
+        Direction visibleGoalEdge = kInvalidDirection;
+        if (_guestLineOfSightEnabled && peep.is<Guest>() && (edges & ~(1 << chosenEdge)))
+        {
+            visibleGoalEdge = GetLineOfSight(loc, firstTileElement->asPath(), goal, edges, lineOfSight);
+            state.lineOfSight = &lineOfSight;
+        }
+
+        if (visibleGoalEdge != kInvalidDirection)
+        {
+            LogPathfinding(&peep, "Goal %d,%d,%d is in sight in direction %d", goal.x, goal.y, goal.z, visibleGoalEdge);
+            chosenEdge = visibleGoalEdge;
+        }
         // Peep has multiple edges still to try.
-        if (edges & ~(1 << chosenEdge))
+        else if (edges & ~(1 << chosenEdge))
         {
             uint8_t bestJunctions = 0;
             TileCoordsXYZ bestJunctionList[16];
